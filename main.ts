@@ -4,7 +4,11 @@
 // with a tRNS key when every transparent pixel shares one value), pick per-row PNG filters from
 // several strategies and keep the one that really compresses smallest (ranked by zlib), then write
 // the winner with our own optimal-parsing DEFLATE encoder (shortest-path parse over LZ77 matches,
-// two/three cost-model iterations, dynamic Huffman, block splitting). Pure Node stdlib, deterministic.
+// seven cost-model iterations keeping the best parse, dynamic Huffman, block splitting).
+// v3 encoder: two matches per position (longest + longest-near, distance <= 256; the near match
+// is offered only in the last two iterations, once the cost model has settled on the far-match
+// optimum), full length-symbol-bucket landings for long matches, longer hash chains on small
+// inputs. Pure Node stdlib, deterministic.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -244,6 +248,8 @@ for (let s = 0; s < 29; s++) {
   const base = LEN_BASE[s], next = s === 28 ? 259 : LEN_BASE[s + 1];
   for (let l = base; l < next; l++) { LEN_SYM[l] = 257 + s; LEN_EXT[l] = LEN_EXTRA[s]; }
 }
+const LEN_BUCKET_MAX = new Uint16Array(29);
+for (let s = 0; s < 29; s++) LEN_BUCKET_MAX[s] = (s === 28 ? 258 : LEN_BASE[s + 1] - 1);
 const DIST_SYM = new Uint16Array(32769), DIST_EXT = new Uint8Array(32769);
 for (let s = 0; s < 30; s++) {
   const base = DIST_BASE[s], next = s === 29 ? 32769 : DIST_BASE[s + 1];
@@ -346,14 +352,22 @@ function kraftValid(lengths, maxLen) {
   return sum === 1 << maxLen;
 }
 
-// Longest LZ77 match (length, distance) at every position, via a hash chain.
-// Positions inside a long match reuse its continuation (same distance, length shortened
-// by the offset) instead of a fresh chain search: the continuation is exact for that
-// candidate, and a fresh search at an interior position rarely finds a better match.
+// LZ77 matches at every position, via a hash chain: the longest match, plus the
+// longest match at a near distance (<= 256) so the parse can prefer a short,
+// cheap-distance match over a long, far one. Positions inside a long match reuse
+// its continuation (same distance, length shortened by the offset) instead of a
+// fresh chain search: the continuation is exact for that candidate, and a fresh
+// search at an interior position rarely finds a better match.
 function findMatches(data, maxChain, skipMin) {
   const n = data.length;
   const len = new Uint16Array(n);
   const dist = new Uint16Array(n);
+  // Second match per position: the longest match at a NEAR distance (<=256).
+  // A long match at a far distance has an expensive distance code and can
+  // crowd out a shorter near match the parse would prefer; keeping both
+  // lets the shortest path choose. Gated in the parse on distance cost.
+  const lenN = new Uint16Array(n);
+  const distN = new Uint16Array(n);
   const HASH_BITS = 15, HASH_SIZE = 1 << HASH_BITS;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n);
@@ -379,9 +393,15 @@ function findMatches(data, maxChain, skipMin) {
     if (cand0 < 0) continue;
     const maxLen = Math.min(258, n - i);
     let bestLen = 2, bestDist = 0;
+    let nearLen = 2, nearDist = 0;
     let cand = cand0, chain = 0;
     const limit = Math.max(0, i - 32768);
     while (cand >= limit && chain++ < MAX_CHAIN) {
+      const d = i - cand;
+      if (d <= 256 && data[cand + nearLen] === data[i + nearLen]) {
+        const l = matchLen(cand, i, maxLen);
+        if (l > nearLen) { nearLen = l; nearDist = d; }
+      }
       if (data[cand + bestLen] === data[i + bestLen]) {
         const l = matchLen(cand, i, maxLen);
         if (l > bestLen) { bestLen = l; bestDist = i - cand; if (l >= 258) break; }
@@ -390,25 +410,28 @@ function findMatches(data, maxChain, skipMin) {
     }
     if (bestLen >= 3) {
       len[i] = bestLen; dist[i] = bestDist;
+      if (nearLen >= 3 && nearDist !== bestDist) { lenN[i] = nearLen; distN[i] = nearDist; }
       if (bestLen >= SKIP_MIN) {
         const end = Math.min(n, i + bestLen);
         for (let k = 1; k < bestLen && i + k < end; k++) {
-          if (bestLen - k >= 3) { len[i + k] = bestLen - k; dist[i + k] = bestDist; }
+          if (bestLen - k >= 3) {
+            len[i + k] = bestLen - k; dist[i + k] = bestDist;
+            if (bestDist <= 256) { lenN[i + k] = bestLen - k; distN[i + k] = bestDist; }
+          }
         }
         skipUntil = end;
       }
     }
   }
-  return { len, dist };
+  return { len, dist, lenN, distN };
 }
 
 // Shortest-path parse of one block under a cost model (costs in bits). The incoming edge of
 // each position is recorded so the token stream can be walked back from the block end.
-function parseBlock(data, s, e, lenArr, distArr, litCost, lenCost, distCost) {
+function parseBlock(data, s, e, lenArr, distArr, lenNArr, distNArr, litCost, lenCost, distCost, work) {
   const m = e - s;
-  const costs = new Float64Array(m + 1).fill(Infinity);
-  const inLen = new Int16Array(m + 1);
-  const inDist = new Uint16Array(m + 1);
+  const costs = work.costs, inLen = work.inLen, inDist = work.inDist;
+  costs.fill(Infinity, 0, m + 1);
   costs[0] = 0;
   for (let i = 0; i < m; i++) {
     const base = costs[i];
@@ -420,6 +443,17 @@ function parseBlock(data, s, e, lenArr, distArr, litCost, lenCost, distCost) {
     if (L >= 3) {
       const d = distArr[pos];
       const dc = distCost[DIST_SYM[d]] + DIST_EXT[d];
+      // Long matches only: also try the farthest landing in each length-symbol
+      // bucket above 64 (66, 82, 98, 114, 130, 162, 194, 226, 257). v1 tried
+      // only 64 and L there, missing landings that reach a better match start.
+      // At most 9 extra relaxations, only where L > 64.
+      if (L > 64) {
+        for (let sIdx = LEN_SYM[L] - 257 - 1; sIdx >= 19; sIdx--) {
+          const l = LEN_BUCKET_MAX[sIdx];
+          const c = base + lenCost[257 + sIdx] + LEN_EXT[l] + dc;
+          if (c < costs[i + l]) { costs[i + l] = c; inLen[i + l] = l; inDist[i + l] = d; }
+        }
+      }
       const maxTry = Math.min(L, 64);
       for (let l = maxTry; l >= 3; l--) {
         const c = base + lenCost[LEN_SYM[l]] + LEN_EXT[l] + dc;
@@ -430,24 +464,62 @@ function parseBlock(data, s, e, lenArr, distArr, litCost, lenCost, distCost) {
         const c = base + lenCost[LEN_SYM[L]] + LEN_EXT[L] + dc;
         if (c < costs[i + L]) { costs[i + L] = c; inLen[i + L] = L; inDist[i + L] = d; }
       }
+      // Near match: only worth trying when its distance code is cheaper than
+      // the far match's (else the far match dominates it at every length).
+      // Enabled only in the last iterations (see deflateOptimal): the cost
+      // model first settles on the far-match optimum, then near matches are
+      // offered as an improvement under the mature model, and keep-best can
+      // still take a pre-near parse if the near route is worse (i006).
+      const L2 = lenNArr && pos < data.length ? lenNArr[pos] : 0;
+      if (L2 >= 3) {
+        const d2 = distNArr[pos];
+        const dc2 = distCost[DIST_SYM[d2]] + DIST_EXT[d2];
+        if (dc2 < dc && d2 !== d) {
+          if (L2 > 64) {
+            for (let sIdx = LEN_SYM[L2] - 257 - 1; sIdx >= 19; sIdx--) {
+              const l = LEN_BUCKET_MAX[sIdx];
+              const c = base + lenCost[257 + sIdx] + LEN_EXT[l] + dc2;
+              if (c < costs[i + l]) { costs[i + l] = c; inLen[i + l] = l; inDist[i + l] = d2; }
+            }
+          }
+          const maxTry2 = Math.min(L2, 64);
+          for (let l = maxTry2; l >= 3; l--) {
+            const c = base + lenCost[LEN_SYM[l]] + LEN_EXT[l] + dc2;
+            if (c < costs[i + l]) { costs[i + l] = c; inLen[i + l] = l; inDist[i + l] = d2; }
+            else break;
+          }
+          if (L2 > maxTry2) {
+            const c = base + lenCost[LEN_SYM[L2]] + LEN_EXT[L2] + dc2;
+            if (c < costs[i + L2]) { costs[i + L2] = c; inLen[i + L2] = L2; inDist[i + L2] = d2; }
+          }
+        }
+      }
     }
   }
   const litFreq = new Uint32Array(288);
   const distFreq = new Uint32Array(30);
-  const rev = [];
-  let i = m;
+  // Token stream in flat typed arrays (no per-token objects: the old
+  // {lit}/{len,dist} objects were millions of allocations per run).
+  // tokLen 0 = literal (byte in tokVal), >0 = match length (dist in tokVal).
+  const tokLen = new Int16Array(m + 1);
+  const tokVal = new Uint16Array(m + 1);
+  let i = m, w = m;
   while (i > 0) {
     const l = inLen[i];
-    if (l === 0) { rev.push({ lit: data[s + i - 1] }); i -= 1; }
-    else { rev.push({ len: l, dist: inDist[i] }); i -= l; }
-  }
-  rev.reverse();
-  for (const t of rev) {
-    if (t.lit !== undefined) litFreq[t.lit]++;
-    else { litFreq[LEN_SYM[t.len]]++; distFreq[DIST_SYM[t.dist]]++; }
+    if (l === 0) {
+      const lit = data[s + i - 1];
+      tokLen[w] = 0; tokVal[w] = lit; litFreq[lit]++;
+      i -= 1;
+    } else {
+      const d = inDist[i];
+      tokLen[w] = l; tokVal[w] = d;
+      litFreq[LEN_SYM[l]]++; distFreq[DIST_SYM[d]]++;
+      i -= l;
+    }
+    w--;
   }
   litFreq[256]++;
-  return { tokens: rev, litFreq, distFreq };
+  return { tokLen, tokVal, tokStart: w + 1, tokCount: m - w, litFreq, distFreq };
 }
 
 function buildDynamicHeader(ll, dl) {
@@ -487,37 +559,73 @@ function buildDynamicHeader(ll, dl) {
 function deflateOptimal(data) {
   const n = data.length;
   const BLOCK = 1 << 19; // 512 KiB blocks
-  const ITERATIONS = 3;
-  const CHAIN = 1024; // long chains pay off: palette/grey data repeats 3-grams far back
+  const ITERATIONS = 7;
+  // Longer chains on small inputs only: palette/grey streams are ~0.9 MB and
+  // their findMatches is cheap, while the big RGB/RGBA streams dominate the
+  // wall. (Chain 2048 everywhere cost +15s for +2,434; most of the gain is
+  // on the small streams.)
+  const CHAIN = data.length < 1500000 ? 2048 : 1024; // long chains pay off: palette/grey data repeats 3-grams far back
   const SKIP_MIN = 128; // only very long matches skip the interior search
-  const { len, dist } = findMatches(data, CHAIN, SKIP_MIN);
+  const { len, dist, lenN, distN } = findMatches(data, CHAIN, SKIP_MIN);
   const bw = new BitWriter(n + 65536);
   const fixedLitCode = codesFromLengths(FIXED_LITLEN);
   const fixedDistCode = codesFromLengths(FIXED_DIST);
   for (let s = 0; s < n; s += BLOCK) {
     const e = Math.min(n, s + BLOCK);
     const isFinal = e === n;
+    const work = {
+      costs: new Float64Array(e - s + 1),
+      inLen: new Int16Array(e - s + 1),
+      inDist: new Uint16Array(e - s + 1),
+    };
     let litCost = FIXED_LITLEN, lenCost = FIXED_LITLEN, distCost = FIXED_DIST;
     let litLen = FIXED_LITLEN, distLen = FIXED_DIST;
     let parse = null;
+    // Keep the best parse seen across iterations, scored by its own actual
+    // encoded bit length: the cost model oscillates, so the last iteration
+    // is not always the smallest (e.g. i002 regressed from iter 3 to 10).
+    let bestParse = null, bestLitLen = null, bestDistLen = null, bestBits = Infinity;
     for (let it = 0; it < ITERATIONS; it++) {
-      parse = parseBlock(data, s, e, len, dist, litCost, lenCost, distCost);
+      // Near matches off for the early iterations, on for the last two.
+      const useNear = it >= ITERATIONS - 2;
+      parse = parseBlock(data, s, e, len, dist, useNear ? lenN : null, useNear ? distN : null, litCost, lenCost, distCost, work);
       litLen = huffmanLengths(parse.litFreq, 15);
       distLen = huffmanLengths(parse.distFreq, 15);
+      let dynBits = 0, fixBits = 0;
+      for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
+        const tl = parse.tokLen[k];
+        if (tl === 0) { const lit = parse.tokVal[k]; dynBits += litLen[lit]; fixBits += FIXED_LITLEN[lit]; }
+        else {
+          const d = parse.tokVal[k];
+          dynBits += litLen[LEN_SYM[tl]] + LEN_EXT[tl] + distLen[DIST_SYM[d]] + DIST_EXT[d];
+          fixBits += FIXED_LITLEN[LEN_SYM[tl]] + LEN_EXT[tl] + FIXED_DIST[DIST_SYM[d]] + DIST_EXT[d];
+        }
+      }
+      dynBits += litLen[256];
+      fixBits += FIXED_LITLEN[256];
+      const hdrIt = buildDynamicHeader(litLen, distLen);
+      let hdrBitsIt = 14 + hdrIt.hclen * 3;
+      for (const [sym] of hdrIt.items) hdrBitsIt += hdrIt.clLen[sym];
+      const dynOkIt = kraftValid(litLen, 15) && kraftValid(distLen, 15) && kraftValid(hdrIt.clLen, 7);
+      const bitsIt = dynOkIt ? Math.min(fixBits, dynBits + hdrBitsIt) : fixBits;
+      if (bitsIt < bestBits) { bestBits = bitsIt; bestParse = parse; bestLitLen = litLen; bestDistLen = distLen; }
       litCost = new Uint8Array(288);
       for (let k = 0; k < 288; k++) litCost[k] = litLen[k] === 0 ? 15 : litLen[k];
       lenCost = litCost;
       distCost = new Uint8Array(30);
       for (let k = 0; k < 30; k++) distCost[k] = distLen[k] === 0 ? 15 : distLen[k];
     }
+    parse = bestParse; litLen = bestLitLen; distLen = bestDistLen;
     const litCode = codesFromLengths(litLen);
     const distCode = codesFromLengths(distLen);
     let dynBits = 0, fixBits = 0;
-    for (const t of parse.tokens) {
-      if (t.lit !== undefined) { dynBits += litLen[t.lit]; fixBits += FIXED_LITLEN[t.lit]; }
+    for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
+      const tl = parse.tokLen[k];
+      if (tl === 0) { const lit = parse.tokVal[k]; dynBits += litLen[lit]; fixBits += FIXED_LITLEN[lit]; }
       else {
-        dynBits += litLen[LEN_SYM[t.len]] + LEN_EXT[t.len] + distLen[DIST_SYM[t.dist]] + DIST_EXT[t.dist];
-        fixBits += FIXED_LITLEN[LEN_SYM[t.len]] + LEN_EXT[t.len] + FIXED_DIST[DIST_SYM[t.dist]] + DIST_EXT[t.dist];
+        const d = parse.tokVal[k];
+        dynBits += litLen[LEN_SYM[tl]] + LEN_EXT[tl] + distLen[DIST_SYM[d]] + DIST_EXT[d];
+        fixBits += FIXED_LITLEN[LEN_SYM[tl]] + LEN_EXT[tl] + FIXED_DIST[DIST_SYM[d]] + DIST_EXT[d];
       }
     }
     dynBits += litLen[256];
@@ -532,15 +640,17 @@ function deflateOptimal(data) {
     bw.writeBits(isFinal ? 1 : 0, 1);
     if (useFixed) {
       bw.writeBits(1, 2);
-      for (const t of parse.tokens) {
-        if (t.lit !== undefined) bw.writeCode(fixedLitCode[t.lit], FIXED_LITLEN[t.lit]);
+      for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
+        const tl = parse.tokLen[k];
+        if (tl === 0) bw.writeCode(fixedLitCode[parse.tokVal[k]], FIXED_LITLEN[parse.tokVal[k]]);
         else {
-          const ls = LEN_SYM[t.len];
+          const d = parse.tokVal[k];
+          const ls = LEN_SYM[tl];
           bw.writeCode(fixedLitCode[ls], FIXED_LITLEN[ls]);
-          if (LEN_EXT[t.len]) bw.writeBits(t.len - LEN_BASE[ls - 257], LEN_EXT[t.len]);
-          const ds = DIST_SYM[t.dist];
+          if (LEN_EXT[tl]) bw.writeBits(tl - LEN_BASE[ls - 257], LEN_EXT[tl]);
+          const ds = DIST_SYM[d];
           bw.writeCode(fixedDistCode[ds], FIXED_DIST[ds]);
-          if (DIST_EXT[t.dist]) bw.writeBits(t.dist - DIST_BASE[ds], DIST_EXT[t.dist]);
+          if (DIST_EXT[d]) bw.writeBits(d - DIST_BASE[ds], DIST_EXT[d]);
         }
       }
       bw.writeCode(fixedLitCode[256], FIXED_LITLEN[256]);
@@ -555,15 +665,17 @@ function deflateOptimal(data) {
         bw.writeCode(clCode[sym], hdr.clLen[sym]);
         if (ebits) bw.writeBits(extra, ebits);
       }
-      for (const t of parse.tokens) {
-        if (t.lit !== undefined) bw.writeCode(litCode[t.lit], litLen[t.lit]);
+      for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
+        const tl = parse.tokLen[k];
+        if (tl === 0) bw.writeCode(litCode[parse.tokVal[k]], litLen[parse.tokVal[k]]);
         else {
-          const ls = LEN_SYM[t.len];
+          const d = parse.tokVal[k];
+          const ls = LEN_SYM[tl];
           bw.writeCode(litCode[ls], litLen[ls]);
-          if (LEN_EXT[t.len]) bw.writeBits(t.len - LEN_BASE[ls - 257], LEN_EXT[t.len]);
-          const ds = DIST_SYM[t.dist];
+          if (LEN_EXT[tl]) bw.writeBits(tl - LEN_BASE[ls - 257], LEN_EXT[tl]);
+          const ds = DIST_SYM[d];
           bw.writeCode(distCode[ds], distLen[ds]);
-          if (DIST_EXT[t.dist]) bw.writeBits(t.dist - DIST_BASE[ds], DIST_EXT[t.dist]);
+          if (DIST_EXT[d]) bw.writeBits(d - DIST_BASE[ds], DIST_EXT[d]);
         }
       }
       bw.writeCode(litCode[256], litLen[256]);
