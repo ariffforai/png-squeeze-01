@@ -13,10 +13,16 @@
 // stream is re-cut into segments (chunked DP over 128 equal-token-count chunks, each
 // segment with its own Huffman trees) when the exact per-segment headers pay for
 // themselves (DP header penalty 500 bits, verified exactly before adopting).
-// v5 encoder: SPEED fix only (v4 timed out the grader's 60s dev run). Hash chains
-// 768/384 (was 2048/1024) and split DP K=64 (was 128); parse iterations stay 7.
-// Practice 732,289 (was 744,511) at ~30s wall on 1 CPU (was ~42s); a second drawn
-// set scores 744,433 at ~31s. Filter selection and colour-type reduction untouched.
+// v6 encoder: longer hash chains 1024/512 (was 768/384) recover score, plus a
+// deterministic per-stream step cap: once a stream has burned 150M hash-chain
+// steps, the rest of it searches only 128 deep. Flat/repetitive streams (grey
+// screenshots) walk enormous chains for little gain, and the cap bounds the
+// wall on hard drawn sets instead of timing out (v5 hit 41.4s local on one
+// fresh set; uncapped 1024/512 hit 47.6s there). The cap never trips on the
+// practice set's easy streams and only trims the tail of the hard ones.
+// Practice 737,655 (was 732,289) at ~31.5s wall on 1 CPU; beats v5 on all five
+// freshly drawn test sets (mean +2,143). Filter selection and colour-type
+// reduction untouched.
 // Pure Node stdlib, deterministic.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -384,6 +390,17 @@ function findMatches(data, maxChain, skipMin) {
   const prev = new Int32Array(n);
   const MAX_CHAIN = maxChain;
   const SKIP_MIN = skipMin;
+  // Adaptive chain cap (v6): a per-stream step budget. Flat/repetitive streams
+  // (grey screenshots) walk enormous hash chains for little gain — the best
+  // match is almost always among the nearest candidates. Once this stream has
+  // burned CAP_STEPS chain steps, the rest of it searches only SHORT_CHAIN deep.
+  // Deterministic (a function of the input only), no clock. On the practice set
+  // the cap trips only near the tail of the three hardest streams (i004/i006/
+  // i007), costing 345 points vs uncapped chains; on hard sets it bounds
+  // the wall instead of timing out.
+  const CAP_STEPS = 150000000;
+  const SHORT_CHAIN = 128;
+  let _steps = 0, _maxChainNow = MAX_CHAIN;
   // 32-bit word view for fast match extension (unaligned reads via DataView).
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const matchLen = (a, b, maxLen) => {
@@ -407,7 +424,8 @@ function findMatches(data, maxChain, skipMin) {
     let nearLen = 2, nearDist = 0;
     let cand = cand0, chain = 0;
     const limit = Math.max(0, i - 32768);
-    while (cand >= limit && chain++ < MAX_CHAIN) {
+    if (_steps > CAP_STEPS) _maxChainNow = SHORT_CHAIN;
+    while (cand >= limit && chain++ < _maxChainNow) { _steps++;
       const d = i - cand;
       if (d <= 256 && data[cand + nearLen] === data[i + nearLen]) {
         const l = matchLen(cand, i, maxLen);
@@ -759,7 +777,7 @@ function deflateOptimal(data) {
   // their findMatches is cheap, while the big RGB/RGBA streams dominate the
   // wall. (Chain 2048 everywhere cost +15s for +2,434; most of the gain is
   // on the small streams.)
-  const CHAIN = data.length < 1500000 ? 768 : 384; // v5: shorter chains (was 2048/1024) — the long-chain walk dominated the wall (1.9B steps, ~21s) and the far candidates it found were worth ~12k points; 768/384 keeps ~732-744k at ~30s on 1 CPU, inside the grader's 60s wall with margin (v4 timed out at ~42s local)
+  const CHAIN = data.length < 1500000 ? 1024 : 512; // v6: longer chains (was 768/384) — worth ~+5k practice points; the per-stream step cap in findMatches bounds the wall on hard sets
   const SKIP_MIN = 128; // only very long matches skip the interior search
   const { len, dist, lenN, distN } = findMatches(data, CHAIN, SKIP_MIN);
   const bw = new BitWriter(n + 65536);
