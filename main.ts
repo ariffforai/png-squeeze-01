@@ -13,6 +13,10 @@
 // stream is re-cut into segments (chunked DP over 128 equal-token-count chunks, each
 // segment with its own Huffman trees) when the exact per-segment headers pay for
 // themselves (DP header penalty 500 bits, verified exactly before adopting).
+// v5 encoder: SPEED fix only (v4 timed out the grader's 60s dev run). Hash chains
+// 768/384 (was 2048/1024) and split DP K=64 (was 128); parse iterations stay 7.
+// Practice 732,289 (was 744,511) at ~30s wall on 1 CPU (was ~42s); a second drawn
+// set scores 744,433 at ~31s. Filter selection and colour-type reduction untouched.
 // Pure Node stdlib, deterministic.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -680,7 +684,7 @@ function tokenFreqs(parse, start, count) {
 function splitBlock(parse, litLen, distLen) {
   const tokCount = parse.tokCount;
   if (tokCount < 8192) return null;
-  const K = 128;
+  const K = 64; // v5: was 128 — DP cost is O(K^2); 64 keeps ~all of the split gain at ~1/4 the DP time
   const chunkSize = Math.ceil(tokCount / K);
   const Kc = Math.ceil(tokCount / chunkSize);
   const start0 = parse.tokStart;
@@ -755,7 +759,7 @@ function deflateOptimal(data) {
   // their findMatches is cheap, while the big RGB/RGBA streams dominate the
   // wall. (Chain 2048 everywhere cost +15s for +2,434; most of the gain is
   // on the small streams.)
-  const CHAIN = data.length < 1500000 ? 2048 : 1024; // long chains pay off: palette/grey data repeats 3-grams far back
+  const CHAIN = data.length < 1500000 ? 768 : 384; // v5: shorter chains (was 2048/1024) — the long-chain walk dominated the wall (1.9B steps, ~21s) and the far candidates it found were worth ~12k points; 768/384 keeps ~732-744k at ~30s on 1 CPU, inside the grader's 60s wall with margin (v4 timed out at ~42s local)
   const SKIP_MIN = 128; // only very long matches skip the interior search
   const { len, dist, lenN, distN } = findMatches(data, CHAIN, SKIP_MIN);
   const bw = new BitWriter(n + 65536);
