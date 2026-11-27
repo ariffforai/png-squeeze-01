@@ -8,7 +8,12 @@
 // v3 encoder: two matches per position (longest + longest-near, distance <= 256; the near match
 // is offered only in the last two iterations, once the cost model has settled on the far-match
 // optimum), full length-symbol-bucket landings for long matches, longer hash chains on small
-// inputs. Pure Node stdlib, deterministic.
+// inputs.
+// v4 encoder: adaptive block splitting on top of v3 — each 512 KiB block's fixed token
+// stream is re-cut into segments (chunked DP over 128 equal-token-count chunks, each
+// segment with its own Huffman trees) when the exact per-segment headers pay for
+// themselves (DP header penalty 500 bits, verified exactly before adopting).
+// Pure Node stdlib, deterministic.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -261,6 +266,8 @@ for (let i = 144; i < 256; i++) FIXED_LITLEN[i] = 9;
 for (let i = 256; i < 280; i++) FIXED_LITLEN[i] = 7;
 for (let i = 280; i < 288; i++) FIXED_LITLEN[i] = 8;
 const FIXED_DIST = new Uint8Array(30).fill(5);
+const fixedLitCode = codesFromLengths(FIXED_LITLEN);
+const fixedDistCode = codesFromLengths(FIXED_DIST);
 
 class BitWriter {
   constructor(cap) { this.buf = new Uint8Array(cap); this.pos = 0; this.bitbuf = 0; this.bitcnt = 0; }
@@ -555,6 +562,190 @@ function buildDynamicHeader(ll, dl) {
   return { hlit, hdist, hclen, clLen, items, ORDER };
 }
 
+
+// Emit one DEFLATE block for tokens [start, start+count) of a parse, choosing
+// fixed vs dynamic Huffman by exact bit count (3-bit header included, BFINAL
+// supplied by the caller through isFinal). Returns the bits written.
+function emitTokens(bw, parse, start, count, litLen, distLen, isFinal) {
+  const litCode = codesFromLengths(litLen);
+  const distCode = codesFromLengths(distLen);
+  let dynBits = 0, fixBits = 0;
+  const kend = start + count;
+  for (let k = start; k < kend; k++) {
+    const tl = parse.tokLen[k];
+    if (tl === 0) { const lit = parse.tokVal[k]; dynBits += litLen[lit]; fixBits += FIXED_LITLEN[lit]; }
+    else {
+      const d = parse.tokVal[k];
+      dynBits += litLen[LEN_SYM[tl]] + LEN_EXT[tl] + distLen[DIST_SYM[d]] + DIST_EXT[d];
+      fixBits += FIXED_LITLEN[LEN_SYM[tl]] + LEN_EXT[tl] + FIXED_DIST[DIST_SYM[d]] + DIST_EXT[d];
+    }
+  }
+  dynBits += litLen[256];
+  fixBits += FIXED_LITLEN[256];
+  const hdr = buildDynamicHeader(litLen, distLen);
+  let hdrBits = 14 + hdr.hclen * 3;
+  for (const [sym] of hdr.items) hdrBits += hdr.clLen[sym];
+  const dynOk = kraftValid(litLen, 15) && kraftValid(distLen, 15) && kraftValid(hdr.clLen, 7);
+  const useFixed = !dynOk || fixBits + 3 <= dynBits + hdrBits;
+  bw.writeBits(isFinal ? 1 : 0, 1);
+  if (useFixed) {
+    bw.writeBits(1, 2);
+    for (let k = start; k < kend; k++) {
+      const tl = parse.tokLen[k];
+      if (tl === 0) bw.writeCode(fixedLitCode[parse.tokVal[k]], FIXED_LITLEN[parse.tokVal[k]]);
+      else {
+        const d = parse.tokVal[k];
+        const ls = LEN_SYM[tl];
+        bw.writeCode(fixedLitCode[ls], FIXED_LITLEN[ls]);
+        if (LEN_EXT[tl]) bw.writeBits(tl - LEN_BASE[ls - 257], LEN_EXT[tl]);
+        const ds = DIST_SYM[d];
+        bw.writeCode(fixedDistCode[ds], FIXED_DIST[ds]);
+        if (DIST_EXT[d]) bw.writeBits(d - DIST_BASE[ds], DIST_EXT[d]);
+      }
+    }
+    bw.writeCode(fixedLitCode[256], FIXED_LITLEN[256]);
+    return fixBits + 3;
+  }
+  bw.writeBits(2, 2);
+  bw.writeBits(hdr.hlit - 257, 5);
+  bw.writeBits(hdr.hdist - 1, 5);
+  bw.writeBits(hdr.hclen - 4, 4);
+  for (let k = 0; k < hdr.hclen; k++) bw.writeBits(hdr.clLen[hdr.ORDER[k]], 3);
+  const clCode = codesFromLengths(hdr.clLen);
+  for (const [sym, extra, ebits] of hdr.items) {
+    bw.writeCode(clCode[sym], hdr.clLen[sym]);
+    if (ebits) bw.writeBits(extra, ebits);
+  }
+  for (let k = start; k < kend; k++) {
+    const tl = parse.tokLen[k];
+    if (tl === 0) bw.writeCode(litCode[parse.tokVal[k]], litLen[parse.tokVal[k]]);
+    else {
+      const d = parse.tokVal[k];
+      const ls = LEN_SYM[tl];
+      bw.writeCode(litCode[ls], litLen[ls]);
+      if (LEN_EXT[tl]) bw.writeBits(tl - LEN_BASE[ls - 257], LEN_EXT[tl]);
+      const ds = DIST_SYM[d];
+      bw.writeCode(distCode[ds], distLen[ds]);
+      if (DIST_EXT[d]) bw.writeBits(d - DIST_BASE[ds], DIST_EXT[d]);
+    }
+  }
+  bw.writeCode(litCode[256], litLen[256]);
+  return dynBits + hdrBits + 3;
+}
+
+// Exact bit cost of encoding tokens [start, start+count) as one block with the
+// given code lengths (3-bit header included). Used to verify a split decision.
+function segmentBits(parse, start, count, litLen, distLen) {
+  let dynBits = 0, fixBits = 0;
+  const kend = start + count;
+  for (let k = start; k < kend; k++) {
+    const tl = parse.tokLen[k];
+    if (tl === 0) { const lit = parse.tokVal[k]; dynBits += litLen[lit]; fixBits += FIXED_LITLEN[lit]; }
+    else {
+      const d = parse.tokVal[k];
+      dynBits += litLen[LEN_SYM[tl]] + LEN_EXT[tl] + distLen[DIST_SYM[d]] + DIST_EXT[d];
+      fixBits += FIXED_LITLEN[LEN_SYM[tl]] + LEN_EXT[tl] + FIXED_DIST[DIST_SYM[d]] + DIST_EXT[d];
+    }
+  }
+  dynBits += litLen[256];
+  fixBits += FIXED_LITLEN[256];
+  const hdr = buildDynamicHeader(litLen, distLen);
+  let hdrBits = 14 + hdr.hclen * 3;
+  for (const [sym] of hdr.items) hdrBits += hdr.clLen[sym];
+  const dynOk = kraftValid(litLen, 15) && kraftValid(distLen, 15) && kraftValid(hdr.clLen, 7);
+  return 3 + (dynOk ? Math.min(fixBits, dynBits + hdrBits) : fixBits);
+}
+
+// Frequencies of tokens [start, start+count): litFreq[288], distFreq[30].
+function tokenFreqs(parse, start, count) {
+  const litFreq = new Uint32Array(288);
+  const distFreq = new Uint32Array(30);
+  const kend = start + count;
+  for (let k = start; k < kend; k++) {
+    const tl = parse.tokLen[k];
+    if (tl === 0) litFreq[parse.tokVal[k]]++;
+    else { litFreq[LEN_SYM[tl]]++; distFreq[DIST_SYM[parse.tokVal[k]]]++; }
+  }
+  litFreq[256]++;
+  return { litFreq, distFreq };
+}
+
+// Adaptive block splitting (zopfli direction): the parse is fixed, but a 512 KiB
+// block's token stream is re-cut into segments, each with its own Huffman trees,
+// when the local statistics pay for the extra headers. Chunked DP over K
+// equal-token-count chunks: segment cost from prefix-sum frequencies, dynamic
+// header charged at a constant HDR_PENALTY for ranking; the chosen cut is then
+// verified with exact per-segment headers and adopted only if it beats the
+// unsplit block exactly. Returns null (no split) or an array of token ranges.
+function splitBlock(parse, litLen, distLen) {
+  const tokCount = parse.tokCount;
+  if (tokCount < 8192) return null;
+  const K = 128;
+  const chunkSize = Math.ceil(tokCount / K);
+  const Kc = Math.ceil(tokCount / chunkSize);
+  const start0 = parse.tokStart;
+  // Per-chunk frequencies, then prefix sums.
+  const prefLit = new Uint32Array((Kc + 1) * 288);
+  const prefDist = new Uint32Array((Kc + 1) * 30);
+  for (let c = 0; c < Kc; c++) {
+    const cs = start0 + c * chunkSize;
+    const cc = Math.min(chunkSize, tokCount - c * chunkSize);
+    prefLit.set(prefLit.subarray(c * 288, (c + 1) * 288), (c + 1) * 288);
+    prefDist.set(prefDist.subarray(c * 30, (c + 1) * 30), (c + 1) * 30);
+    for (let k = cs; k < cs + cc; k++) {
+      const tl = parse.tokLen[k];
+      if (tl === 0) prefLit[(c + 1) * 288 + parse.tokVal[k]]++;
+      else {
+        prefLit[(c + 1) * 288 + LEN_SYM[tl]]++;
+        prefDist[(c + 1) * 30 + DIST_SYM[parse.tokVal[k]]]++;
+      }
+    }
+  }
+  const HDR_PENALTY = 500;
+  const litF = new Uint32Array(288), distF = new Uint32Array(30);
+  const approxSegCost = (i, j) => {
+    for (let s = 0; s < 288; s++) litF[s] = prefLit[j * 288 + s] - prefLit[i * 288 + s];
+    for (let s = 0; s < 30; s++) distF[s] = prefDist[j * 30 + s] - prefDist[i * 30 + s];
+    litF[256]++;
+    const ll = huffmanLengths(litF, 15);
+    const dl = huffmanLengths(distF, 15);
+    let dyn = 0, fix = 0;
+    for (let s = 0; s < 288; s++) { dyn += litF[s] * ll[s]; fix += litF[s] * FIXED_LITLEN[s]; }
+    for (let s = 0; s < 30; s++) { dyn += distF[s] * dl[s]; fix += distF[s] * FIXED_DIST[s]; }
+    const dynOk = kraftValid(ll, 15) && kraftValid(dl, 15);
+    return 3 + (dynOk ? Math.min(fix, dyn + HDR_PENALTY) : fix);
+  };
+  const dp = new Float64Array(Kc + 1).fill(Infinity);
+  const par = new Int16Array(Kc + 1).fill(-1);
+  dp[0] = 0;
+  for (let j = 1; j <= Kc; j++) {
+    for (let i = 0; i < j; i++) {
+      const c = dp[i] + approxSegCost(i, j);
+      if (c < dp[j]) { dp[j] = c; par[j] = i; }
+    }
+  }
+  if (par[Kc] === 0) return null; // unsplit wins the DP outright
+  // Reconstruct chunk cuts.
+  const cuts = [];
+  for (let j = Kc; j > 0;) { const i = par[j]; cuts.push([i, j]); j = i; }
+  cuts.reverse();
+  // Exact verification: per-segment lengths + exact headers vs the unsplit block.
+  let splitBits = 0;
+  const segs = [];
+  for (const [i, j] of cuts) {
+    const s = start0 + i * chunkSize;
+    const cnt = Math.min(j * chunkSize, tokCount) - i * chunkSize;
+    const { litFreq, distFreq } = tokenFreqs(parse, s, cnt);
+    const ll = huffmanLengths(litFreq, 15);
+    const dl = huffmanLengths(distFreq, 15);
+    splitBits += segmentBits(parse, s, cnt, ll, dl);
+    segs.push({ start: s, count: cnt, litLen: ll, distLen: dl });
+  }
+  const unsplitBits = segmentBits(parse, start0, tokCount, litLen, distLen);
+  if (splitBits >= unsplitBits) return null;
+  return segs;
+}
+
 // Optimal-parsing DEFLATE: raw deflate stream (no zlib wrapper) for `data`.
 function deflateOptimal(data) {
   const n = data.length;
@@ -568,8 +759,6 @@ function deflateOptimal(data) {
   const SKIP_MIN = 128; // only very long matches skip the interior search
   const { len, dist, lenN, distN } = findMatches(data, CHAIN, SKIP_MIN);
   const bw = new BitWriter(n + 65536);
-  const fixedLitCode = codesFromLengths(FIXED_LITLEN);
-  const fixedDistCode = codesFromLengths(FIXED_DIST);
   for (let s = 0; s < n; s += BLOCK) {
     const e = Math.min(n, s + BLOCK);
     const isFinal = e === n;
@@ -616,69 +805,13 @@ function deflateOptimal(data) {
       for (let k = 0; k < 30; k++) distCost[k] = distLen[k] === 0 ? 15 : distLen[k];
     }
     parse = bestParse; litLen = bestLitLen; distLen = bestDistLen;
-    const litCode = codesFromLengths(litLen);
-    const distCode = codesFromLengths(distLen);
-    let dynBits = 0, fixBits = 0;
-    for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
-      const tl = parse.tokLen[k];
-      if (tl === 0) { const lit = parse.tokVal[k]; dynBits += litLen[lit]; fixBits += FIXED_LITLEN[lit]; }
-      else {
-        const d = parse.tokVal[k];
-        dynBits += litLen[LEN_SYM[tl]] + LEN_EXT[tl] + distLen[DIST_SYM[d]] + DIST_EXT[d];
-        fixBits += FIXED_LITLEN[LEN_SYM[tl]] + LEN_EXT[tl] + FIXED_DIST[DIST_SYM[d]] + DIST_EXT[d];
+    const segs = splitBlock(parse, litLen, distLen);
+    if (segs) {
+      for (let si = 0; si < segs.length; si++) {
+        emitTokens(bw, parse, segs[si].start, segs[si].count, segs[si].litLen, segs[si].distLen, isFinal && si === segs.length - 1);
       }
-    }
-    dynBits += litLen[256];
-    fixBits += FIXED_LITLEN[256];
-    const hdr = buildDynamicHeader(litLen, distLen);
-    let hdrBits = 14 + hdr.hclen * 3;
-    for (const [sym] of hdr.items) hdrBits += hdr.clLen[sym];
-    // A dynamic block is used only when its code lengths form complete codes; otherwise
-    // the fixed Huffman block (always valid) is the safe fallback.
-    const dynOk = kraftValid(litLen, 15) && kraftValid(distLen, 15) && kraftValid(hdr.clLen, 7);
-    const useFixed = !dynOk || fixBits + 3 <= dynBits + hdrBits;
-    bw.writeBits(isFinal ? 1 : 0, 1);
-    if (useFixed) {
-      bw.writeBits(1, 2);
-      for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
-        const tl = parse.tokLen[k];
-        if (tl === 0) bw.writeCode(fixedLitCode[parse.tokVal[k]], FIXED_LITLEN[parse.tokVal[k]]);
-        else {
-          const d = parse.tokVal[k];
-          const ls = LEN_SYM[tl];
-          bw.writeCode(fixedLitCode[ls], FIXED_LITLEN[ls]);
-          if (LEN_EXT[tl]) bw.writeBits(tl - LEN_BASE[ls - 257], LEN_EXT[tl]);
-          const ds = DIST_SYM[d];
-          bw.writeCode(fixedDistCode[ds], FIXED_DIST[ds]);
-          if (DIST_EXT[d]) bw.writeBits(d - DIST_BASE[ds], DIST_EXT[d]);
-        }
-      }
-      bw.writeCode(fixedLitCode[256], FIXED_LITLEN[256]);
     } else {
-      bw.writeBits(2, 2);
-      bw.writeBits(hdr.hlit - 257, 5);
-      bw.writeBits(hdr.hdist - 1, 5);
-      bw.writeBits(hdr.hclen - 4, 4);
-      for (let k = 0; k < hdr.hclen; k++) bw.writeBits(hdr.clLen[hdr.ORDER[k]], 3);
-      const clCode = codesFromLengths(hdr.clLen);
-      for (const [sym, extra, ebits] of hdr.items) {
-        bw.writeCode(clCode[sym], hdr.clLen[sym]);
-        if (ebits) bw.writeBits(extra, ebits);
-      }
-      for (let k = parse.tokStart, kend = parse.tokStart + parse.tokCount; k < kend; k++) {
-        const tl = parse.tokLen[k];
-        if (tl === 0) bw.writeCode(litCode[parse.tokVal[k]], litLen[parse.tokVal[k]]);
-        else {
-          const d = parse.tokVal[k];
-          const ls = LEN_SYM[tl];
-          bw.writeCode(litCode[ls], litLen[ls]);
-          if (LEN_EXT[tl]) bw.writeBits(tl - LEN_BASE[ls - 257], LEN_EXT[tl]);
-          const ds = DIST_SYM[d];
-          bw.writeCode(distCode[ds], distLen[ds]);
-          if (DIST_EXT[d]) bw.writeBits(d - DIST_BASE[ds], DIST_EXT[d]);
-        }
-      }
-      bw.writeCode(litCode[256], litLen[256]);
+      emitTokens(bw, parse, parse.tokStart, parse.tokCount, litLen, distLen, isFinal);
     }
   }
   bw.flush();
